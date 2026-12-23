@@ -1,0 +1,143 @@
+name: E-commerce CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths: ["lab 13/ecommerce/**", ".github/workflows/ecommerce-ci-cd.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["lab 13/ecommerce/**", ".github/workflows/ecommerce-ci-cd.yml"]
+  workflow_dispatch: # adds a "Run workflow" button
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: lab 13/ecommerce
+
+env:
+  IMAGE_TAG: ${{ github.sha }} # every version of the shop is tagged with its commit
+
+jobs:
+  # ---------- Continuous integration ----------
+  test:
+    name: 1. Build and unit test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            lab 13/ecommerce/package-lock.json
+            lab 13/ecommerce/frontend/package-lock.json
+      - name: API - install
+        run: npm ci
+      - name: API - compile and unit test
+        run: npm test
+      - name: Frontend - install and build
+        working-directory: lab 13/ecommerce/frontend
+        run: npm ci && npm run build
+      - name: Report known vulnerabilities (does not stop the pipeline)
+        continue-on-error: true
+        run: npm audit --omit=dev --audit-level=high
+
+  images:
+    name: 2. Build, test and publish images
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      DB_PASSWORD: ci-only-password
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set image name (must be lowercase)
+        run: echo "IMAGE_PREFIX=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+      - name: Build images
+        run: docker compose build
+      - name: Start the whole shop
+        run: docker compose up -d --no-build --wait --wait-timeout 120
+      - name: End-to-end tests
+        run: node --test test/api.test.js
+      - name: Show logs if something failed
+        if: failure()
+        run: docker compose logs
+      # Only main is published; pull requests stop here.
+      - name: Log in to GitHub Container Registry
+        if: github.ref == 'refs/heads/main'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the tested images
+        if: github.ref == 'refs/heads/main'
+        run: |
+          for name in api web; do
+            image="$IMAGE_PREFIX/ecommerce-$name"
+            docker tag "$image:$IMAGE_TAG" "$image:latest"
+            docker push "$image:$IMAGE_TAG"
+            docker push "$image:latest"
+          done
+
+  # ---------- Continuous deployment ----------
+  staging:
+    name: 3. Deploy to staging
+    needs: images
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest # staging is a clean temporary machine, thrown away afterwards
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Deploy the published images
+        run: |
+          mkdir "$RUNNER_TEMP/shop"
+          cp docker-compose.yml deploy/deploy.sh "$RUNNER_TEMP/shop/"
+          echo "DB_PASSWORD=staging-only-password" > "$RUNNER_TEMP/shop/.env"
+          IMAGE_PREFIX="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" bash "$RUNNER_TEMP/shop/deploy.sh" "$IMAGE_TAG"
+      - name: End-to-end tests on staging
+        run: node --test test/api.test.js
+
+  production:
+    name: 4. Deploy to production
+    needs: staging
+    # Runs only after you add a server: set the repository variable DEPLOY_ENABLED to true.
+    if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency: production # never two deployments at once
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_deploy
+      - name: Deploy over SSH
+        env:
+          SERVER: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          remote() { ssh -i ~/.ssh/id_deploy "$SERVER" "$@"; }
+          scp -i ~/.ssh/id_deploy docker-compose.yml deploy/deploy.sh "$SERVER:ecommerce/"
+          echo "$REGISTRY_TOKEN" | remote "docker login ghcr.io -u $GITHUB_ACTOR --password-stdin"
+          remote "IMAGE_PREFIX=ghcr.io/${GITHUB_REPOSITORY_OWNER,,} bash ecommerce/deploy.sh $IMAGE_TAG"
